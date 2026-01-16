@@ -1,5 +1,5 @@
 // src/components/App.js
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import Header from './Header';
 import GroupList from './GroupList';
 import ChannelList from './ChannelList';
@@ -7,37 +7,59 @@ import Player from './Player';
 import { loadM3uFromUrl } from '../utils/m3uParser';
 import '../styles/App.css';
 
+// Custom debounce hook
+function useDebounce(value, delay) {
+  const [debouncedValue, setDebouncedValue] = useState(value);
+
+  useEffect(() => {
+    const handler = setTimeout(() => {
+      setDebouncedValue(value);
+    }, delay);
+
+    return () => {
+      clearTimeout(handler);
+    };
+  }, [value, delay]);
+
+  return debouncedValue;
+}
+
 function App() {
   const [m3uUrl, setM3uUrl] = useState('');
   const [isLoading, setIsLoading] = useState(false);
+  const [loadingProgress, setLoadingProgress] = useState(0);
   const [error, setError] = useState(null);
   const [groups, setGroups] = useState([]);
   const [channels, setChannels] = useState([]);
   const [selectedGroup, setSelectedGroup] = useState(null);
   const [selectedChannel, setSelectedChannel] = useState(null);
-  const [filteredGroups, setFilteredGroups] = useState([]);
-  const [filteredChannels, setFilteredChannels] = useState([]);
   const [groupSearch, setGroupSearch] = useState('');
   const [channelSearch, setChannelSearch] = useState('');
   const [isUrlEntered, setIsUrlEntered] = useState(false);
 
+  // Debounce search inputs (300ms delay)
+  const debouncedGroupSearch = useDebounce(groupSearch, 300);
+  const debouncedChannelSearch = useDebounce(channelSearch, 300);
+
   // Load playlist when URL is submitted
-  const handleLoadPlaylist = async () => {
+  const handleLoadPlaylist = useCallback(async () => {
     if (!m3uUrl) {
       setError('Please enter a valid M3U URL');
       return;
     }
 
     setIsLoading(true);
+    setLoadingProgress(0);
     setError(null);
 
     try {
-      const { groups, channels } = await loadM3uFromUrl(m3uUrl);
+      const { groups, channels } = await loadM3uFromUrl(m3uUrl, (progress) => {
+        setLoadingProgress(progress);
+      });
       setGroups(groups);
-      setFilteredGroups(groups);
       setChannels(channels);
       setIsUrlEntered(true);
-      
+
       // Save to localStorage for convenience
       localStorage.setItem('m3uUrl', m3uUrl);
     } catch (error) {
@@ -45,51 +67,52 @@ function App() {
       console.error('Error loading playlist:', error);
     } finally {
       setIsLoading(false);
+      setLoadingProgress(0);
     }
-  };
+  }, [m3uUrl]);
 
-  // Filter groups based on search
-  useEffect(() => {
-    if (groups.length > 0) {
-      const filtered = groups.filter(group => 
-        group.name.toLowerCase().includes(groupSearch.toLowerCase())
+  // Memoized filtered groups based on debounced search
+  const filteredGroups = useMemo(() => {
+    if (groups.length === 0) return [];
+    if (!debouncedGroupSearch) return groups;
+
+    const searchLower = debouncedGroupSearch.toLowerCase();
+    return groups.filter(group =>
+      group.name.toLowerCase().includes(searchLower)
+    );
+  }, [debouncedGroupSearch, groups]);
+
+  // Memoized filtered channels based on debounced search and selected group
+  const filteredChannels = useMemo(() => {
+    if (channels.length === 0) return [];
+
+    let filtered = channels;
+
+    if (selectedGroup) {
+      filtered = channels.filter(channel => channel.group === selectedGroup.name);
+    }
+
+    if (debouncedChannelSearch) {
+      const searchLower = debouncedChannelSearch.toLowerCase();
+      filtered = filtered.filter(channel =>
+        channel.name.toLowerCase().includes(searchLower)
       );
-      setFilteredGroups(filtered);
     }
-  }, [groupSearch, groups]);
 
-  // Filter channels based on search and selected group
-  useEffect(() => {
-    if (channels.length > 0) {
-      let filtered = channels;
-      
-      if (selectedGroup) {
-        filtered = channels.filter(channel => channel.group === selectedGroup.name);
-      }
-      
-      if (channelSearch) {
-        filtered = filtered.filter(channel => 
-          channel.name.toLowerCase().includes(channelSearch.toLowerCase())
-        );
-      }
-      
-      setFilteredChannels(filtered);
-    }
-  }, [channelSearch, selectedGroup, channels]);
+    return filtered;
+  }, [debouncedChannelSearch, selectedGroup, channels]);
 
-  // Handle group selection
-  const handleGroupSelect = (group) => {
+  // Memoized callbacks
+  const handleGroupSelect = useCallback((group) => {
     setSelectedGroup(group);
     setSelectedChannel(null);
-  };
+  }, []);
 
-  // Handle channel selection
-  const handleChannelSelect = (channel) => {
+  const handleChannelSelect = useCallback((channel) => {
     setSelectedChannel(channel);
-  };
+  }, []);
 
-  // Handle logout/reset
-  const handleLogout = () => {
+  const handleLogout = useCallback(() => {
     localStorage.removeItem('m3uUrl');
     setM3uUrl('');
     setIsUrlEntered(false);
@@ -97,7 +120,7 @@ function App() {
     setChannels([]);
     setSelectedGroup(null);
     setSelectedChannel(null);
-  };
+  }, []);
 
   // Check for saved URL on component mount
   useEffect(() => {
@@ -105,19 +128,25 @@ function App() {
     if (savedUrl) {
       setM3uUrl(savedUrl);
       setIsUrlEntered(true);
-      loadM3uFromUrl(savedUrl)
+      setIsLoading(true);
+      loadM3uFromUrl(savedUrl, (progress) => {
+        setLoadingProgress(progress);
+      })
         .then(({ groups, channels }) => {
           setGroups(groups);
-          setFilteredGroups(groups);
           setChannels(channels);
         })
         .catch(error => {
           console.error('Error loading saved playlist:', error);
           setError('Failed to load saved playlist');
           handleLogout();
+        })
+        .finally(() => {
+          setIsLoading(false);
+          setLoadingProgress(0);
         });
     }
-  }, []);
+  }, [handleLogout]);
 
   return (
     <div className="app-container">
@@ -134,14 +163,25 @@ function App() {
             onChange={(e) => setM3uUrl(e.target.value)}
             placeholder="Enter m3u URL here"
             className="m3u-input"
+            onKeyPress={(e) => {
+              if (e.key === 'Enter' && !isLoading) {
+                handleLoadPlaylist();
+              }
+            }}
           />
           <button onClick={handleLoadPlaylist} disabled={isLoading} className="load-button">
-            {isLoading ? 'Loading...' : 'Load Playlist'}
+            {isLoading ? `Loading... ${loadingProgress}%` : 'Load Playlist'}
           </button>
           {error && <p className="error-message">{error}</p>}
         </div>
       ) : (
         <div className="main-content">
+          {isLoading && (
+            <div className="loading-overlay">
+              <div className="loading-spinner"></div>
+              <p>Loading playlist... {loadingProgress}%</p>
+            </div>
+          )}
           <div className="sidebar">
             <div className="groups-section">
               <input
@@ -151,13 +191,13 @@ function App() {
                 onChange={(e) => setGroupSearch(e.target.value)}
                 className="search-input"
               />
-              <GroupList 
-                groups={filteredGroups} 
+              <GroupList
+                groups={filteredGroups}
                 selectedGroup={selectedGroup}
                 onGroupSelect={handleGroupSelect}
               />
             </div>
-            
+
             <div className="channels-section">
               <input
                 type="text"
@@ -166,14 +206,14 @@ function App() {
                 onChange={(e) => setChannelSearch(e.target.value)}
                 className="search-input"
               />
-              <ChannelList 
+              <ChannelList
                 channels={filteredChannels}
                 selectedChannel={selectedChannel}
                 onChannelSelect={handleChannelSelect}
               />
             </div>
           </div>
-          
+
           <div className="player-section">
             <Player channel={selectedChannel} />
           </div>
